@@ -1352,7 +1352,7 @@ function searchEntries (raw, provider) {
 }
 
 /** One chat's entries, brought up to date by reading only what was appended. */
-function searchEntriesFor (s) {
+function searchEntriesFor (s, persist = true) {
   const idx = searchIndex()
   let st; try { st = fs.statSync(s.file) } catch { return [] }
   const prev = idx[s.file]
@@ -1371,7 +1371,7 @@ function searchEntriesFor (s) {
   const added = searchEntries(buf.subarray(0, end).toString('utf8'), s.provider)
   const e = resume ? prev.e.concat(added) : added
   idx[s.file] = { mtime: st.mtimeMs, off: (resume ? prev.off : 0) + end, e }
-  saveSearchIndexSoon()
+  if (persist) saveSearchIndexSoon()
   return e
 }
 
@@ -1414,7 +1414,7 @@ function search (q, { limit = 60, perChat = 6, onChat = null, sanitize = null, i
     if (!s) continue
     const entries = s.provider === 'rovo'
       ? s.turns.map(t => ({ r: t.role, t: t.text, ts: t.ts }))
-      : searchEntriesFor(s)
+      : searchEntriesFor(s, !includeRovo)    // the extra worker never competes to write the shared index
     const hits = []
     let total = 0
     for (const en of entries) {

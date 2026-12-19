@@ -3,8 +3,10 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { once } = require('node:events')
+const { Worker } = require('node:worker_threads')
 
-test('Rovo CLI history stays local to the read-only view', t => {
+test('Rovo CLI history stays local to the read-only view', async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'logbook-rovo-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const key = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
@@ -94,11 +96,26 @@ test('Rovo CLI history stays local to the read-only view', t => {
   ].map(row => JSON.stringify(row)).join('\n') + '\n')
   assert.equal(scan.index(true).length, 2)
   assert.deepEqual(scan.search('flower').chats.map(c => c.provider).sort(), ['claude', 'codex'])
+  // The host fallback retains the source filter but never opts into snapshot reads.
+  assert.equal(scan.search('flower', { source: 'rovo' }).total, 0)
+  assert.equal(scan.search('flower', { source: 'claude' }).matches, 1)
   fs.utimesSync(file, new Date(response.timestamp), new Date(response.timestamp))
   const first = scan.search('flower', { includeRovo: true, limit: 1 })
   assert.equal(first.chats[0].id, id)
   assert.equal(first.truncated, true)
   assert.equal(find('flower').matches, 3)
+  // Only the worker for snapshot searches can give that newest hit the first slot.
+  for (const withRovo of [false, true]) {
+    const w = new Worker(path.join(__dirname, '..', 'search-worker.js'), { workerData: { withRovo } })
+    try {
+      w.postMessage({ type: 'search', id: 1, q: 'flower', source: 'all', limit: 1 })
+      const [hit] = await once(w, 'message', { signal: AbortSignal.timeout(10000) })
+      assert.equal(hit.chat.provider === 'rovo', withRovo)
+      assert.equal(hit.at.total, withRovo ? 3 : 2)
+    } finally {
+      await w.terminate()
+    }
+  }
   for (const source of ['claude', 'codex', 'rovo']) {
     const streamed = []
     const page = scan.search('flower', {

@@ -100,9 +100,16 @@ function watchTranscripts (ctx) {
       const [sid, aid] = id.split('#')
       if (!ids.has(id) && !(aid && (ids.has('agent-' + aid) || ids.has(sid)))) continue
       const gen = opened.get(post)
+      if (id.startsWith('rovo:')) {
+        // Refresh asks for a full snapshot. Let other views and the next flush carry on.
+        if (!fresh.has(id)) fresh.set(id, rovoRead(id))
+        fresh.get(id).then(data => {
+          if (data && open.get(post) === id && opened.get(post) === gen) post({ type: 'session', data, live: true })
+        }).catch(() => {})
+        continue
+      }
       if (!fresh.has(id)) {
-        const reader = id.startsWith('rovo:') ? 'rovoTranscript' : 'transcript'
-        fresh.set(id, aid ? liveCall('agentTranscript', sid, aid) : liveCall(reader, id))
+        fresh.set(id, aid ? liveCall('agentTranscript', sid, aid) : liveCall('transcript', id))
       }
       const data = await fresh.get(id)
       if (open.get(post) !== id) continue        // moved to another chat meanwhile
@@ -173,30 +180,32 @@ function watchTranscripts (ctx) {
  * not open, and Resume did nothing, until the search finished. Only the newest
  * query's result is delivered - anything older has been typed past.
  */
-let SEARCHER = null, searchSeq = 0
+let searchSeq = 0
 const searchLatest = new WeakMap()     // who asked -> its newest search id; one asker never supersedes another
-const searchWaiting = new Map()
+// A slow snapshot search or its timeout must not take Find a Chat down with it.
+const searchWorkers = new Map()
 
-function searcher () {
-  if (SEARCHER) return SEARCHER
+function searcher (withRovo = false) {
+  if (searchWorkers.has(withRovo)) return searchWorkers.get(withRovo)
   const { Worker } = require('node:worker_threads')
-  SEARCHER = new Worker(path.join(__dirname, 'search-worker.js'))
-  SEARCHER.on('message', m => {
-    const fn = searchWaiting.get(m.id)
-    if (!m.chat) searchWaiting.delete(m.id)     // the final result ends the query
+  const w = new Worker(path.join(__dirname, 'search-worker.js'), { workerData: { withRovo } })
+  w.waiting = new Map()
+  w.on('message', m => {
+    const fn = w.waiting.get(m.id)
     if (fn) fn(m)
   })
   // a worker that dies takes its queries with it: tell each one, or the panel
   // says "Searching messages…" for ever
   const gone = () => {
-    SEARCHER = null
-    for (const fn of searchWaiting.values()) fn({ error: 'stopped' })
-    searchWaiting.clear()
+    if (searchWorkers.get(withRovo) === w) searchWorkers.delete(withRovo)
+    for (const fn of w.waiting.values()) fn({ error: 'stopped' })
+    w.waiting.clear()
   }
-  SEARCHER.on('error', gone)
-  SEARCHER.on('exit', gone)
-  SEARCHER.unref()
-  return SEARCHER
+  w.on('error', gone)
+  w.on('exit', gone)
+  w.unref()
+  searchWorkers.set(withRovo, w)
+  return w
 }
 
 /**
@@ -208,12 +217,12 @@ function searcher () {
 // The live refresh of a running chat re-reads the whole of it about
 // once a second, and a long chat takes most of that second to read: in one lane,
 // opening any other chat waited behind those reads. It gets a lane of its own.
-// A sweep of Rovo snapshots must not queue ahead of a click to open a chat either.
+// Keep snapshot discovery and detail reads off both of those queues.
 const CHATW = { main: null, live: null, rovo: null }
 let chatSeq = 0
 const chatWaiting = new Map()       // id -> { fn, args, resolve }
 const chatHere = (fn, args) => {
-  if (fn === 'rovoSessions') return null   // never run a full sweep on the extension host
+  if (fn === 'rovoSessions' || fn === 'rovoTranscript') return null   // keep snapshot reads off the host
   try { return scan[fn](...args) } catch { return null }
 }
 
@@ -258,15 +267,20 @@ function callOn (lane, fn, args) {
 }
 const chatCall = (fn, ...args) => callOn('main', fn, args)
 const liveCall = (fn, ...args) => callOn('live', fn, args)
+const rovoRead = id => callOn('rovo', 'rovoTranscript', [id])
 
 function runSearch (q, post, limit, who = post, { source = 'all', includeRovo = false } = {}) {
   // the webview asks for more chats 60 at a time; it is still a message, so bound it
   limit = Math.min(5000, Math.max(60, Math.floor(+limit) || 60))
   const id = ++searchSeq
   searchLatest.set(who, id)
+  const withRovo = includeRovo && (source === 'all' || source === 'rovo') && scan.hasRovo()
   let w
-  try { w = searcher() } catch {
-    post({ type: 'results', q, data: scan.search(q, { limit, source, includeRovo }) })    // no worker, do it here
+  try { w = searcher(withRovo) } catch {
+    // Keep the original fallback, but never scan a library of snapshots on the host.
+    const data = scan.search(q, { limit, source })
+    if (withRovo) data.failed = true
+    post({ type: 'results', q, data })
     return
   }
   const found = [], t0 = Date.now()
@@ -274,12 +288,12 @@ function runSearch (q, post, limit, who = post, { source = 'all', includeRovo = 
   // never left waiting: a search that has not finished in this long is stopped,
   // and whatever it found so far is shown with a note that it did not finish
   const watchdog = setTimeout(() => {
-    if (!searchWaiting.has(id)) return
-    try { SEARCHER?.terminate() } catch {}
+    if (!w.waiting.has(id)) return
+    try { w.terminate() } catch {}
   }, 25000)
-  searchWaiting.set(id, m => {
+  w.waiting.set(id, m => {
     if (m.chat) { found.push(m.chat); last = m.at || last }
-    else { clearTimeout(watchdog); searchWaiting.delete(id) }
+    else { clearTimeout(watchdog); w.waiting.delete(id) }
     if (id !== searchLatest.get(who)) return              // typed past this one
     if (m.error) {
       const qq = String(q).trim().toLowerCase()
@@ -290,7 +304,7 @@ function runSearch (q, post, limit, who = post, { source = 'all', includeRovo = 
     if (m.chat) post({ type: 'results', q, chat: m.chat, at: m.at })
     else post({ type: 'results', q, data: m.data })
   })
-  w.postMessage({ type: 'search', q, id, limit, source, includeRovo })
+  w.postMessage({ type: 'search', q, id, limit, source })
 }
 
 // every folder this window has open: a multi-root workspace has several, and
@@ -3494,7 +3508,7 @@ const READY = new Map()   // id -> { at, data }
 const LOADING = new Map()  // id -> the read already under way, so a click joins it
 const WHOLE = new Map()    // id -> a whole-chat read under way after its quick copy
 function transcriptSoon (id) {
-  if (typeof id === 'string' && id.startsWith('rovo:')) return chatCall('rovoTranscript', id)
+  if (typeof id === 'string' && id.startsWith('rovo:')) return rovoRead(id)
   const hit = READY.get(id)
   if (hit && Date.now() - hit.at < 8000) return hit.data
   // a click right after the hover started a read: wait for that one, not a second
